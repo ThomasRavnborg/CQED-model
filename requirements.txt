@@ -1,0 +1,8 @@
+numpy
+scipy
+pandas
+matplotlib
+PySide6          # GUI only (PyQt6 or PyQt5 also work)
+ipykernel        # to run main.ipynb
+tqdm             # optional: nicer sweep progress bars
+pytest           # optional: tests/

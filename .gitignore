@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+
+# result store: temporary and lock files written during a save
+results/*.tmp
+results/*.lock
+
+# exported figures (LatexFigure.save default)
+figures/
