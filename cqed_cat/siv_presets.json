@@ -1,0 +1,64 @@
+{
+ "_readme": [
+  "Presets for cqed_cat/guiv2.py. Edit freely; the GUI re-reads this file every time the preset list is opened.",
+  "Each preset has an optional 'description' (shown as tooltip) and either or both of:",
+  "  'device': {g, kappa_wg, kappa_sc, gamma, ds}  -> sets kappa = kappa_wg + kappa_sc, gamma, C = 4 g^2/(kappa gamma), eta = kappa_wg/kappa, ds",
+  "  'values': any GUI input field, applied after 'device'. Field keys: kappa, gamma, C, eta, ds, beta, r_in,",
+  "            gamma_d, sigma_sd, sigma_sd_diff, b_flip, p_dark, eta_out, xi, eps_init, rot_err, t_over_T2, eps_ro",
+  "Fields a preset does not mention keep their current value. All rates/frequencies in the same unit as kappa.",
+  "Keys starting with '_' are ignored. 'Save current...' in the GUI adds a preset with every field to this file."
+ ],
+ "GUI default": {
+  "description": "(g, k, gamma) = (21.6, 0.123, 105) GHz, eta = 0.99, beta = 1.5, no errors",
+  "values": {
+   "kappa": 21.6,
+   "gamma": 0.123,
+   "C": 105.0,
+   "eta": 0.99,
+   "ds": 2.0,
+   "beta": 1.5,
+   "r_in": 0.0,
+   "gamma_d": 0.0,
+   "sigma_sd": 0.0,
+   "sigma_sd_diff": 0.0,
+   "b_flip": 0.0,
+   "p_dark": 0.0,
+   "eta_out": 1.0,
+   "xi": 1.0,
+   "eps_init": 0.0,
+   "rot_err": 0.0,
+   "t_over_T2": 0.0,
+   "eps_ro": 0.0
+  }
+ },
+ "Hacker et. al.": {
+  "description": "(g, k, gamma) = 2pi x (7.8, 2.5, 3.0) MHz, eta = 0.92",
+  "device": {
+   "g": 7.8,
+   "kappa_wg": 2.3,
+   "kappa_sc": 0.2,
+   "gamma": 3.0,
+   "ds": 6835.0
+  }
+ },
+ "Knaut-like (IonQ)": {
+  "description": "(g, k, gamma) = (5.0, 150, 0.10) GHz, eta = 0.80",
+  "device": {
+   "g": 5.0,
+   "kappa_wg": 120.0,
+   "kappa_sc": 30.0,
+   "gamma": 0.1,
+   "ds": 1.05
+  }
+ },
+ "Stas 2026 L (IonQ)": {
+  "description": "(g, k, gamma) = (8.8, 84, 0.107) GHz, eta = 0.833",
+  "device": {
+   "g": 8.8,
+   "kappa_wg": 70.0,
+   "kappa_sc": 14.0,
+   "gamma": 0.107,
+   "ds": 0.62
+  }
+ }
+}

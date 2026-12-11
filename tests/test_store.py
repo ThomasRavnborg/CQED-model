@@ -7,7 +7,7 @@ from cqed_cat.sweep import grid_points
 
 
 def _result(F):
-    return dict(F=F, beta=1.0, r_out=0.0, dc=1.0, om_p=2.0, phi=0.5, on_bound="",
+    return dict(F=F, alpha=1.0, r_out=0.0, dc=1.0, om_p=2.0, phi=0.5, on_bound="",
                 method="test", nfev=1, runtime_s=0.0,
                 timestamp=pd.Timestamp.now().isoformat(timespec="seconds"),
                 model_version=MODEL_VERSION)

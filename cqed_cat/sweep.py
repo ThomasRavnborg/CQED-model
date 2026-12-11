@@ -26,39 +26,40 @@ from .store import MODEL_VERSION, POINT_COLS, canonical, model_inputs, point_key
 def compute_point(params, method="global", x0=None, best_kw=None, progress=None, stop=None):
     """Optimise one point and evaluate every figure of merit (no caching).
 
-    method 'global': best() (structured multistart; ~4 s without SiV noise)
-           'local' : optimize() from x0 = (beta, r_out, dc, om_p, phi)
-    best_kw          extra keyword arguments for best() (strategy, n_jobs, ...)
+    method 'global': best() (differential evolution over the detunings + local polish)
+           'local' : optimize() from x0 = (alpha, r_out, dc, om_p, phi)
+    best_kw          extra keyword arguments for best() (popsize, maxiter, n_local,
+                     workers, ...)
     progress(i, n), stop()   optional callbacks; a stop raises OptimisationCancelled
     Returns a dict with the store.RESULT_COLS entries."""
     p = canonical(params)
     P, C, ds = model_inputs(p)
-    fit_r, bmin = p["fit_r"], p["beta_min"]
+    fit_r, amax = p["fit_r"], p["alpha_max"]
     t0 = time.time()
     on_bound = ""
     if method == "global" or x0 is None:
-        kw = dict(best_kw or {})
-        kw.setdefault("beta_bounds", (bmin, max(5.0, 2 * P.alpha + 1, bmin + 1)))
-        F, x, info = best(C, ds, P, fit_r=fit_r, progress=progress, stop=stop, **kw)
+        F, x, info = best(C, ds, P, fit_r=fit_r, alpha_max=amax, progress=progress, stop=stop,
+                          **(best_kw or {}))
         nfev, on_bound, method = info["nfev"], ";".join(info["on_bound"]), "global"
     else:
         x0 = np.array(x0, float)
         if not fit_r:
             x0[1] = 0.0
-        r = optimize(C, ds, P, x0, n_starts=3, fit_r=fit_r, beta_min=bmin,
+        x0[0] = min(max(x0[0], 0.0), amax)
+        r = optimize(C, ds, P, x0, n_starts=3, fit_r=fit_r, alpha_max=amax,
                      progress=progress, stop=stop)
         F, x, nfev, method = 1 - r.fun, r.x, r.nfev, "local"
     x = np.array(x, float)
     x[4] %= 2 * np.pi
     F, info = fidelity(x, C, ds, P, return_details=True)
     wh = wigner_heralded(x, C, ds, P, np.zeros(1))          # exact P(m), F_m, nbar_m
-    F_id, b_id, r_id = ideal_fidelity(P.eta, C, P.alpha, P.r_in, fit_r=fit_r, beta_min=bmin)
+    F_id, a_id, r_id = ideal_fidelity(P.eta, C, P.beta, P.r_in, fit_r=fit_r, alpha_max=amax)
     return dict(F=float(F), F_plus=wh[+1][2], F_minus=wh[-1][2], P_plus=wh[+1][1],
                 P_minus=wh[-1][1], nbar_plus=wh[+1][3], nbar_minus=wh[-1][3],
-                beta=x[0], r_out=x[1], dc=x[2], om_p=x[3], phi=x[4], chi=float(info["chi"]),
+                alpha=x[0], r_out=x[1], dc=x[2], om_p=x[3], phi=x[4], chi=float(info["chi"]),
                 coherence=float(info["coherence_|O|"]), F_ideal=float(F_id),
-                beta_ideal=float(b_id), r_ideal=float(r_id),
-                F_base=float(coherent_baseline(x[0], x[1])), on_bound=on_bound,
+                alpha_ideal=float(a_id), r_ideal=float(r_id),
+                F_base=float(coherent_baseline(P.beta, x[1])), on_bound=on_bound,
                 method=method, nfev=int(nfev), runtime_s=round(time.time() - t0, 3),
                 timestamp=pd.Timestamp.now().isoformat(timespec="seconds"),
                 model_version=MODEL_VERSION)
@@ -80,7 +81,7 @@ def run_point(store, params, method="global", x0=None, force=False, best_kw=None
 
 
 def point_vector(row):
-    """The optimised p = (beta, r_out, dc, om_p, phi) of a stored row."""
+    """The optimised p = (alpha, r_out, dc, om_p, phi) of a stored row."""
     return row[POINT_COLS].to_numpy(float)
 
 
@@ -201,7 +202,7 @@ def sweep(store, base, grid, method="global", n_jobs=1, improve=False, best_kw=N
                        global_every=k runs best() at every k-th point.
     improve  also re-optimise points already in the store; a result only
              replaces the stored one if its fidelity is higher
-    best_kw  extra keyword arguments for best() (strategy, n_screen, ...)
+    best_kw  extra keyword arguments for best() (popsize, maxiter, n_local, ...)
 
     Interrupting (Ctrl-C / the stop button) keeps everything computed so far."""
     pts = grid_points(base, grid, snake=(method == "warm"))

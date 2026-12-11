@@ -20,7 +20,8 @@ beam splitter acting on coherent states, so all overlaps stay analytic.
 
 Input and target
 ----------------
-The input D(alpha)S(r_in)|0> is fixed (alpha real, r_in > 0 squeezes the
+The target cat size beta and the input squeezing r_in are fixed by the user;
+the input amplitude alpha (real) is optimised (r_in > 0 squeezes the
 amplitude quadrature). It is written exactly as a Gaussian superposition of
 coherent states along a line,
     D(alpha)S(r)|0>  ~  int dt exp(-t^2/2s^2) D(alpha)|v t>,
@@ -29,8 +30,8 @@ so every quantity becomes a double Gaussian integral over (t, t') with complex
 quadratic exponent, which is evaluated in closed form. For r_in = 0 this
 reduces exactly to the coherent-state expressions.
 The target is the squeezed cat [D(beta) + e^{-i theta} D(-beta)] S(r_out)|0>
-rotated by phi; beta and r_out are optimised together with dc, om_p and phi:
-    p = (beta, r_out, dc, om_p, phi)
+rotated by phi, centred at the origin (no displacement). The optimised vector is
+    p = (alpha, r_out, dc, om_p, phi)
 
 Units: all rates/frequencies in the same units as kappa (e.g. 2pi*GHz).
 Spin-coherence time only enters as the ratio t_seq / T2, so it is unit-free.
@@ -74,8 +75,8 @@ class SiVParams:
     kappa: float = 21.6
     gamma: float = 0.123          # radiative decay rate of the optical transition
     eta: float = 0.64             # kappa_wg / kappa
-    # input state D(alpha) S(r_in)|0>
-    alpha: float = np.sqrt(np.pi) # input coherent amplitude (real, fixed)
+    # target cat and input state D(alpha) S(r_in)|0>
+    beta: float = 1.5             # target cat amplitude (fixed); alpha is optimised
     r_in: float = 0.0             # input squeezing; > 0 squeezes the amplitude quadrature
     # SiV optical decoherence
     gamma_d: float = 0.0
@@ -101,7 +102,7 @@ class SiVParams:
     n_tau: int = 8                # Gauss-Legendre nodes for the Raman flip time
 
 
-PARAM_NAMES = ("beta", "r_out", "dc", "om_p", "phi")
+PARAM_NAMES = ("alpha", "r_out", "dc", "om_p", "phi")
 TARGETS = ((+1, 0.0), (-1, np.pi))     # outcome m -> cat parity phase theta
 
 
@@ -270,7 +271,7 @@ def branch_amplitudes(P, g, dc, om_p, om_a):
     Identical to your amps() for gamma_d = 0. With pure dephasing the optical
     coherence decays at gamma/2 + gamma_d; the rate 2*gamma_d*|sigma|^2 at which
     coherent excitation is converted to incoherent excitation defines G_deph.
-    |r|^2 + |t|^2 + |G_rad|^2 + |G_deph|^2 = 1 (checked in tests/test_model.py)."""
+    |r|^2 + |t|^2 + |G_rad|^2 + |G_deph|^2 = 1 (checked in self_test)."""
     A = P.gamma / 2 + P.gamma_d - 1j * (om_p - om_a)
     Z = P.kappa / 2 - 1j * dc + g ** 2 / A
     r = 1 - P.eta * P.kappa / Z
@@ -306,7 +307,7 @@ def _propagate(p, C, ds, P):
        q_s   |amplitude|^2 into branch-specific modes (incoherent dephasing)
        l_s   Raman flip probability per photon
     plus the same for a dark emitter (bare cavity)."""
-    beta, r_out, dc, om_p, phi = p
+    alpha, r_out, dc, om_p, phi = p
     g = np.sqrt(C * P.kappa * P.gamma / 4)
     rot = np.exp(-1j * phi)              # frame in which the target lies on the real axis
     DC, DD, W = _sd_grid(P.n_quad, P.sigma_sd, P.sigma_sd_diff, P.gamma / 2 + P.gamma_d)
@@ -488,10 +489,11 @@ def _coherence(D, inp):
 def fidelity(p, C, ds, P, return_details=False):
     """Average fidelity sum_m p_m <T_m|rho_m|T_m> of the heralded state with the
     target squeezed cat of matching parity, maximised over the readout phase chi.
-    p = (beta, r_out, dc, om_p, phi); input D(alpha)S(r_in)|0> from P."""
+    p = (alpha, r_out, dc, om_p, phi): input D(alpha)S(r_in)|0>, target cat of
+    amplitude P.beta and squeezing r_out."""
     D = _propagate(p, C, ds, P)
-    inp = _input(P.alpha, P.r_in)
-    out = _core(D, inp, p[0], p[1], spin_state(P), readout_povm(P), P.p_dark, P.n_tau,
+    inp = _input(p[0], P.r_in)
+    out = _core(D, inp, P.beta, p[1], spin_state(P), readout_povm(P), P.p_dark, P.n_tau,
                 details=return_details)
     if return_details:
         F, info = out
@@ -520,31 +522,27 @@ def _ideal_D(eta, C):
             "a_0": np.zeros(1, complex), "e_0": np.zeros((1, 1), complex)}, ru, rd
 
 
-def ideal_fidelity(eta, C, alpha, r_in=0.0, fit_r=True, beta_min=0.05, centred=False):
+def ideal_fidelity(eta, C, beta, r_in=0.0, fit_r=True, alpha_max=10.0):
     """Fidelity of the ideal "sees / does not see the atom" protocol: probe and
     cavity resonant with the spin-up transition, spin-down transition uncoupled
     (g = 0), perfect spin control, no SiV decoherence, eta_out = xi = 1. Only
     the cavity loss (eta) and the free-space scattering (finite C) remain:
         r_up = 1 - 2 eta/(1 + C),   r_down = 1 - 2 eta,
     i.e. output branches |r_up alpha> and |r_down alpha> (no displacement).
-    The target cat is centred at the origin, as in the full model, so the
-    fidelity is low when r_down is far from -1 (eta well below 1) and tends to
-    1 for eta -> 1, C -> infinity. beta (>= beta_min) and r_out (if fit_r) are
-    optimised locally, starting from beta = alpha (r_up - r_down)/2, r_out = r_in.
-    centred=True instead centres the target between the two branches
-    (equivalent to displacing the output by -alpha (r_up + r_down)/2).
-    Returns (F, beta, r_out)."""
+    The target cat of amplitude beta is centred at the origin, as in the full
+    model, so the fidelity is low when r_down is far from -1 (eta well below 1)
+    and tends to 1 for eta -> 1, C -> infinity. alpha (<= alpha_max) and r_out
+    (if fit_r) are optimised, starting from alpha = 2 beta/(r_up - r_down).
+    Returns (F, alpha, r_out)."""
     D, ru, rd = _ideal_D(eta, C)
-    inp = _input(alpha, r_in)
-    disp = alpha * (ru + rd) / 2 if centred else 0.0
     rho, M = IDEAL_SPIN
 
     def f(x):
-        return -_core(D, inp, x[0], x[1] if fit_r else 0.0, rho, M, 0.0, 1, disp)
+        return -_core(D, _input(x[0], r_in), beta, x[1] if fit_r else 0.0, rho, M, 0.0, 1)
 
-    x0 = [max(alpha * (ru - rd) / 2, beta_min), r_in]
+    x0 = [min(2 * beta / max(ru - rd, 1e-9), alpha_max), r_in]
     x0 = x0 if fit_r else x0[:1]
-    bnds = [(beta_min, None)] + [(-2.0, 2.0)] * (len(x0) - 1)
+    bnds = [(0.0, alpha_max)] + [(-2.0, 2.0)] * (len(x0) - 1)
     r = minimize(f, x0, method="Nelder-Mead", bounds=bnds,
                  options=dict(xatol=1e-7, fatol=1e-10, maxiter=2000))
     return -r.fun, r.x[0], (r.x[1] if fit_r else 0.0)
@@ -645,7 +643,7 @@ def heralded_state(p, C, ds, P, m, nmax=40, n_gh=40):
     n_gh Gauss-Hermite nodes (the fidelity itself is computed exactly)."""
     _, info = fidelity(p, C, ds, P, return_details=True)
     D = _propagate(p, C, ds, P)
-    R = _rho_terms(D, _input(P.alpha, P.r_in), P.n_tau, nmax, n_gh)
+    R = _rho_terms(D, _input(p[0], P.r_in), P.n_tau, nmax, n_gh)
     rho = spin_state(P)
     M = readout_povm(P)[m].astype(complex)
     M[1, 0] *= np.exp(1j * info["chi"])
@@ -752,7 +750,7 @@ def wigner_heralded(p, C, ds, P, xvec, yvec=None, chunk=None):
     yvec = xvec if yvec is None else yvec
     _, info = fidelity(p, C, ds, P, return_details=True)
     D = _propagate(p, C, ds, P)
-    inp = _input(P.alpha, P.r_in)
+    inp = _input(p[0], P.r_in)
     X, Y = np.meshgrid(xvec, yvec)
     zc = (X + 1j * Y).ravel()
     tr = _wigner_terms(D, inp, P.n_tau, None)
@@ -802,18 +800,24 @@ def _obj(x, C, ds, P, fit_r):
     return infidelity(_full(x, fit_r), C, ds, P)
 
 
-def optimize(C, ds, P, x0, n_starts=6, seed=0, fit_r=True, beta_min=0.05,
+def _local_bounds(alpha_max, fit_r, dc_bounds=(None, None), om_p_bounds=(None, None),
+                  r_bounds=(-1.5, 1.5)):
+    b = [(0.0, alpha_max), r_bounds, dc_bounds, om_p_bounds, (None, None)]
+    return b if fit_r else [b[0]] + b[2:]
+
+
+def optimize(C, ds, P, x0, n_starts=6, seed=0, fit_r=True, alpha_max=10.0,
              progress=None, stop=None):
-    """Local refinement: Nelder-Mead from p0 = (beta, r_out, dc, om_p, phi) plus a
-    few randomly perturbed starts, with beta >= beta_min. For a global search use
-    best(). fit_r=False keeps r_out = 0. progress(i, n) / stop() are optional
-    callbacks. Returns a scipy result whose x is the full p vector."""
+    """Local refinement: Nelder-Mead from p0 = (alpha, r_out, dc, om_p, phi) plus a
+    few randomly perturbed starts, with 0 <= alpha <= alpha_max. For a global
+    search use best(). fit_r=False keeps r_out = 0. progress(i, n) / stop() are
+    optional callbacks. Returns a scipy result whose x is the full p vector."""
     rng = np.random.default_rng(seed)
     x0 = np.asarray(x0, float)
     scale = np.array([0.2 * abs(x0[0]) + 0.1, 0.1, 0.1 * P.kappa, 0.2 * abs(ds) + 0.1, 0.5])
     x0, scale = _reduce(x0, fit_r), _reduce(scale, fit_r)
-    x0[0] = max(x0[0], beta_min)
-    bnds = [(beta_min, None)] + [(None, None)] * (len(x0) - 1)
+    x0[0] = np.clip(x0[0], 0.0, alpha_max)
+    bnds = _local_bounds(alpha_max, fit_r)
     top = None
     for k in range(n_starts):
         if stop is not None and stop():
@@ -821,7 +825,7 @@ def optimize(C, ds, P, x0, n_starts=6, seed=0, fit_r=True, beta_min=0.05,
         if progress is not None:
             progress(k, n_starts)
         start = x0 + (0 if k == 0 else rng.normal(0, scale))
-        start[0] = max(abs(start[0]), beta_min)
+        start[0] = np.clip(abs(start[0]), 0.0, alpha_max)
         res = minimize(_obj, start, args=(C, ds, P, fit_r), method="Nelder-Mead", bounds=bnds,
                        options=dict(xatol=1e-7, fatol=1e-10, maxiter=6000, maxfev=12000))
         if top is None or res.fun < top.fun:
@@ -829,30 +833,6 @@ def optimize(C, ds, P, x0, n_starts=6, seed=0, fit_r=True, beta_min=0.05,
     top.x = _full(top.x, fit_r)
     top.x[4] %= 2 * np.pi
     return top
-
-
-def dc_window(C, ds, P, mode="physics"):
-    """Cavity-detuning search window |dc| in [dc_min, dc_max].
-    'physics': your window, dc_min = kappa/2 sqrt(C/Ce_max - 1), Ce_max = ds/gamma
-    'full'   : dc_min = 0."""
-    dc_max = P.kappa / 2 * np.sqrt(max(C - 1, 0.0))
-    Ce_max = ds / P.gamma
-    dc_min = 0.0
-    if mode == "physics" and Ce_max > 0 and C > Ce_max:
-        dc_min = min(P.kappa / 2 * np.sqrt(C / Ce_max - 1), dc_max)
-    return dc_min, dc_max
-
-
-def _on_bound(p, bnds, tol=1e-3):
-    return [PARAM_NAMES[i] for i in (0, 2, 3)
-            if abs(p[i] - bnds[i][0]) < tol * (1 + abs(bnds[i][0]))
-            or abs(p[i] - bnds[i][1]) < tol * (1 + abs(bnds[i][1]))]
-
-
-def _lbfgs_job(args):
-    x0, C, ds, P, bnds, fit_r = args
-    r = minimize(_obj, x0, args=(C, ds, P, fit_r), method="L-BFGS-B", bounds=bnds)
-    return r.fun, r.x, r.nfev
 
 
 def _nominal_reflection(C, ds, P, dc, om_p):
@@ -865,144 +845,131 @@ def _nominal_reflection(C, ds, P, dc, om_p):
     return out
 
 
-def beta_estimate(C, ds, P, dc, om_p):
-    """Cat amplitude expected from the nominal reflection coefficients, and the
-    matching target phase phi = arg(r_up - r_down)."""
+def natural_point(C, ds, P, dc, om_p, alpha_max=10.0):
+    """Input amplitude and target angle that put the two output branches on the
+    target cat: alpha = 2 beta/|r_u - r_d| (capped at alpha_max) and
+    phi = arg(r_u - r_d), from the nominal reflection coefficients."""
     au, ad = _nominal_reflection(C, ds, P, dc, om_p)
-    return P.alpha * np.abs(au - ad) / 2, np.angle(au - ad) % (2 * np.pi)
+    sep = np.abs(au - ad)
+    alpha = np.minimum(2 * P.beta / np.maximum(sep, 1e-12), alpha_max)
+    return alpha, np.angle(au - ad) % (2 * np.pi)
 
 
-def screen(C, ds, P, dc_range, om_p_range, beta_bounds, n_dc=61, n_om=81, n_keep=24,
-           fit_r=True, progress=None, stop=None):
-    """Physics-informed start points: on an (dc, om_p) grid, set beta and phi from
-    the nominal reflection coefficients (cat centred on the two branches),
-    r_out = r_in, evaluate the full fidelity, and keep the n_keep best points
-    that are separated by at least 3 grid steps. Returns (start list, F grid)."""
-    dcs = np.linspace(*dc_range, n_dc)
-    oms = np.linspace(*om_p_range, n_om)
-    DCg, OMg = np.meshgrid(dcs, oms, indexing="ij")
-    B, PH = beta_estimate(C, ds, P, DCg, OMg)
-    B = np.clip(B, *beta_bounds)
-    r0 = P.r_in if fit_r else 0.0
-    F = np.empty(DCg.shape)
-    for i in range(n_dc):
-        if stop is not None and stop():
-            raise OptimisationCancelled
-        for j in range(n_om):
-            F[i, j] = fidelity([B[i, j], r0, DCg[i, j], OMg[i, j], PH[i, j]], C, ds, P)
-        if progress is not None:
-            progress(i + 1, n_dc)
-    order = np.argsort(F, axis=None)[::-1]
+def search_bounds(C, ds, P):
+    """Global search region for (dc, om_p), in the spirit of IonQ's find_pi_point
+    (which searches the probe within 2 ds + 1 of the midpoint of the two lines),
+    but scale-aware: the probe is searched within 2 ds + w of the midpoint ds/2,
+    w = max(ds, gamma (1 + C)) (the Purcell-broadened line width), and the cavity
+    over |dc| <= kappa/2 sqrt(C - 1) (beyond that the emitter no longer shifts
+    the cavity resonance by more than its line width)."""
+    dc_max = P.kappa / 2 * np.sqrt(max(C - 1, 1.0))
+    w = max(abs(ds), P.gamma * (1 + C))
+    half = 2 * abs(ds) + w
+    return (-dc_max, dc_max), (ds / 2 - half, ds / 2 + half)
+
+
+class _StageCost:
+    """Picklable 2-parameter cost for the global stage: for given (dc, om_p)
+    alpha and phi follow from natural_point(), r_out = r_in."""
+
+    def __init__(self, C, ds, P, alpha_max, r0):
+        self.C, self.ds, self.P, self.alpha_max, self.r0 = C, ds, P, alpha_max, r0
+
+    def point(self, x):
+        a, ph = natural_point(self.C, self.ds, self.P, x[0], x[1], self.alpha_max)
+        return np.array([float(a), self.r0, x[0], x[1], float(ph)])
+
+    def __call__(self, x):
+        return infidelity(self.point(x), self.C, self.ds, self.P)
+
+
+def _distinct(pop, energies, n, scale):
+    """Indices of the n best population members that differ by more than 5 % of
+    the search range in some coordinate."""
     kept = []
-    for flat in order:
-        i, j = np.unravel_index(flat, F.shape)
-        if all(abs(i - a) > 2 or abs(j - b) > 2 for a, b in kept):
-            kept.append((i, j))
-        if len(kept) >= n_keep:
+    for i in np.argsort(energies):
+        if all(np.any(np.abs(pop[i] - pop[j]) > 0.05 * scale) for j in kept):
+            kept.append(i)
+        if len(kept) >= n:
             break
-    starts = [np.array([B[i, j], r0, DCg[i, j], OMg[i, j], PH[i, j]]) for i, j in kept]
-    return starts, F
+    return kept
 
 
-def best(C, ds, P, strategy="screen", window="both", n_dc=8, om_p_starts=None,
-         phi_starts=(0.0, np.pi / 2), fit_r=True, beta_bounds=None, r_bounds=(-1.5, 1.5),
-         om_p_bounds=(-1.0, 30.0), n_screen=(61, 81), n_keep=24,
-         polish=True, n_jobs=1, progress=None, stop=None):
-    """Structured multistart optimiser for p = (beta, r_out, dc, om_p, phi), with
-    the input D(alpha)S(r_in)|0> fixed by P. L-BFGS-B is run from a set of
-    start points chosen by `strategy`:
+def best(C, ds, P, fit_r=True, alpha_max=10.0, popsize=15, maxiter=150, tol=1e-4,
+         n_local=3, seed=1, workers=1, dc_bounds=None, om_p_bounds=None,
+         progress=None, stop=None):
+    """Global optimiser for p = (alpha, r_out, dc, om_p, phi), target cat amplitude
+    P.beta fixed. Two stages, following IonQ's find_pi_point:
 
-    'screen' (default): screen() a n_screen = (n_dc, n_om) grid over
-              |dc| <= kappa/2 sqrt(C-1) and om_p_bounds, with beta and phi set
-              from the nominal reflection coefficients, and start from the
-              n_keep best separated points.
-    'grid':   your original start grid: for each sign of dc, n_dc points in the
-              Delta_c window x om_p_starts x phi_starts, beta from the nominal
-              reflection coefficients, r_out = r_in.
-              window: 'physics' = your dc window, 'full' = dc_min = 0,
-              'both' = both windows.
-    'both':   both sets of start points.
+    1. Differential evolution over the two detunings (dc, om_p) only. For each
+       pair, alpha and phi are set so that the two output branches land on the
+       target cat (natural_point), r_out = r_in, and the cost is the full-model
+       infidelity (all noise channels included). This is IonQ's strategy
+       (differential_evolution over probe and cavity detuning, Sobol initial
+       population), with the fidelity as the cost instead of T_cat plus a
+       phase penalty: the conditional-phase condition is built in through phi.
+    2. Local polish over all five parameters (L-BFGS-B, then Nelder-Mead) from
+       the n_local best distinct members of the final population.
 
-    beta_bounds: (beta_min, beta_max). With alpha fixed the fidelity can be
-              raised by shrinking the cat (a coherent state |b> already has
-              fidelity (1 + e^{-2 b^2})/2 with the even cat), so beta_min sets
-              the smallest cat you accept.
-    fit_r:    optimise the target squeezing r_out (else r_out = 0).
-    polish:   final bounded Nelder-Mead refinement of the best point.
-    n_jobs:   > 1 runs the local optimisations in parallel processes.
-    progress(i, n), stop(): optional callbacks (progress report / cancel request);
-              a cancel raises OptimisationCancelled.
+    popsize, maxiter, tol, seed: differential_evolution settings (popsize is
+              per parameter, i.e. 2*popsize members).
+    workers:  > 1 evaluates the population in parallel processes.
+    dc_bounds, om_p_bounds: search region (default search_bounds()).
+    progress(i, n), stop(): optional callbacks; a cancel raises
+              OptimisationCancelled.
 
-    Returns (F, p_opt, info). info['on_bound'] lists parameters sitting on a
-    bound; that usually means a better optimum lies outside the search region."""
-    if om_p_starts is None:
-        om_p_starts = (-0.5, 0.0, ds / 2, ds)
-    if beta_bounds is None:
-        beta_bounds = (0.05, max(5.0, 2 * P.alpha + 1))
+    Returns (F, p_opt, info) with info = {on_bound, dc_bounds, om_p_bounds,
+    nfev, nit}. on_bound lists parameters sitting on a bound of the search
+    region, which usually means the optimum lies outside it."""
+    from scipy.optimize import differential_evolution
+    db, ob = search_bounds(C, ds, P)
+    db = dc_bounds or db
+    ob = om_p_bounds or ob
+    r0 = P.r_in if fit_r else 0.0
+    cost = _StageCost(C, ds, P, alpha_max, r0)
     stopped = (lambda: False) if stop is None else stop
     report = (lambda i, n: None) if progress is None else progress
-    dc_max = P.kappa / 2 * np.sqrt(max(C - 1, 0.0))
-    full_bnds = [beta_bounds, r_bounds, (-dc_max, dc_max), om_p_bounds, (0.0, 2 * np.pi)]
-    lbF, ubF = [b[0] for b in full_bnds], [b[1] for b in full_bnds]
-    jobs = []
-    if strategy in ("screen", "both"):
-        n_rows = n_screen[0]
-        starts, _ = screen(C, ds, P, (-dc_max, dc_max), om_p_bounds, beta_bounds, *n_screen,
-                           n_keep=n_keep, fit_r=fit_r, progress=lambda i, n: report(i, n + n_keep),
-                           stop=stop)
-        jobs += [(_reduce(np.clip(p0, lbF, ubF), fit_r), C, ds, P,
-                  _reduce_b(full_bnds, fit_r), fit_r) for p0 in starts]
-    else:
-        n_rows = 0
-    if strategy in ("grid", "both"):
-        windows = ("physics", "full") if window == "both" else (window,)
-        for w in windows:
-            dc_min, dc_hi = dc_window(C, ds, P, w)
-            for lo, hi in ((dc_min, dc_hi), (-dc_hi, -dc_min)):
-                bnds = [beta_bounds, r_bounds, (lo, hi), om_p_bounds, (0.0, 2 * np.pi)]
-                lb, ub = [b[0] for b in bnds], [b[1] for b in bnds]
-                for dc in np.linspace(lo, hi, n_dc):
-                    for op in om_p_starts:
-                        b0 = beta_estimate(C, ds, P, dc, op)[0]
-                        for ph in phi_starts:
-                            p0 = np.clip([b0, P.r_in if fit_r else 0.0, dc, op, ph], lb, ub)
-                            jobs.append((_reduce(p0, fit_r), C, ds, P, _reduce_b(bnds, fit_r), fit_r))
-    n_tot = n_rows + len(jobs)
-    out = [None] * len(jobs)
-    if n_jobs > 1:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
-        with ProcessPoolExecutor(n_jobs) as ex:
-            futs = {ex.submit(_lbfgs_job, j): i for i, j in enumerate(jobs)}
-            for done, f in enumerate(as_completed(futs)):
-                if stopped():
-                    for g in futs:
-                        g.cancel()
-                    raise OptimisationCancelled
-                out[futs[f]] = f.result()
-                report(n_rows + done + 1, n_tot)
-    else:
-        for i, j in enumerate(jobs):
-            if stopped():
-                raise OptimisationCancelled
-            out[i] = _lbfgs_job(j)
-            report(n_rows + i + 1, n_tot)
-    k = int(np.argmin([o[0] for o in out]))
-    fun, x, bnds = out[k][0], np.array(out[k][1], float), jobs[k][4]
-    nfev = sum(o[2] for o in out) + n_rows * (n_screen[1] if n_rows else 0)
-    if polish:
-        r = minimize(_obj, x, args=(C, ds, P, fit_r), method="Nelder-Mead", bounds=bnds,
-                     options=dict(xatol=1e-8, fatol=1e-12, maxiter=4000))
+    n_tot = maxiter + n_local
+    gen = [0]
+
+    def cb(intermediate_result=None, *a):
+        gen[0] += 1
+        report(min(gen[0], maxiter), n_tot)
+        return bool(stopped())
+
+    de = differential_evolution(cost, [db, ob], popsize=popsize, maxiter=maxiter, tol=tol,
+                                init="sobol", seed=seed, polish=False, callback=cb,
+                                workers=workers, updating="deferred" if workers != 1 else "immediate")
+    if stopped():
+        raise OptimisationCancelled
+    nfev = de.nfev
+    scale = np.array([db[1] - db[0], ob[1] - ob[0]])
+    pop = getattr(de, "population", de.x[None])
+    en = getattr(de, "population_energies", np.array([de.fun]))
+    starts = [cost.point(pop[i]) for i in _distinct(pop, en, n_local, scale)]
+    bnds = _local_bounds(alpha_max, fit_r, db, ob)
+    top = None
+    for k, p0 in enumerate(starts):
+        if stopped():
+            raise OptimisationCancelled
+        x0 = _reduce(p0, fit_r)
+        r = minimize(_obj, x0, args=(C, ds, P, fit_r), method="L-BFGS-B", bounds=bnds)
         nfev += r.nfev
-        if r.fun < fun:
-            fun, x = r.fun, np.array(r.x, float)
-    p = _full(x, fit_r)
+        if top is None or r.fun < top.fun:
+            top = r
+        report(maxiter + k + 1, n_tot)
+    r = minimize(_obj, top.x, args=(C, ds, P, fit_r), method="Nelder-Mead", bounds=bnds,
+                 options=dict(xatol=1e-8, fatol=1e-12, maxiter=4000))
+    nfev += r.nfev
+    if r.fun < top.fun:
+        top = r
+    p = _full(top.x, fit_r)
     p[4] %= 2 * np.pi
-    fb = list(bnds) if fit_r else [bnds[0], (0.0, 0.0)] + list(bnds[1:])
-    return 1 - fun, p, {"on_bound": _on_bound(p, fb), "dc_bounds": fb[2], "nfev": nfev}
-
-
-def _reduce_b(bnds, fit_r):
-    return list(bnds) if fit_r else [bnds[0]] + list(bnds[2:])
+    on_bound = [n for n, v, (lo, hi) in (("alpha", p[0], (0.0, alpha_max)),
+                                          ("dc", p[2], db), ("om_p", p[3], ob))
+                if min(abs(v - lo), abs(v - hi)) < 1e-3 * (1 + abs(hi - lo))]
+    return 1 - top.fun, p, {"on_bound": on_bound, "dc_bounds": db, "om_p_bounds": ob,
+                            "nfev": nfev, "nit": de.nit}
 
 
 CHANNELS = {
@@ -1019,23 +986,21 @@ CHANNELS = {
 }
 
 
-def error_budget(C, ds, P_full, beta_min=1.0, global_each=False, **best_kw):
+def error_budget(C, ds, P_full, global_each=False, **best_kw):
     """Infidelity with each channel switched on alone, then all.
     The baseline (cavity QED only) is optimised globally with best(); each
     channel is then re-optimised locally from the baseline optimum, or
     globally with best() if global_each=True (slower, more robust)."""
-    keep = ("kappa", "gamma", "eta", "alpha", "r_in", "n_quad", "n_tau")
+    keep = ("kappa", "gamma", "eta", "beta", "r_in", "n_quad", "n_tau")
     base = SiVParams(**{k: getattr(P_full, k) for k in keep})
-    best_kw.setdefault("beta_bounds", (beta_min, max(5.0, 2 * P_full.alpha + 1)))
+    fit_r = best_kw.get("fit_r", True)
     Fb, xb, _ = best(C, ds, base, **best_kw)
 
     def opt(P):
         if global_each:
             F, x, _ = best(C, ds, P, **best_kw)
             return 1 - F, x
-        r = minimize(infidelity, xb, args=(C, ds, P), method="Nelder-Mead",
-                     bounds=[(best_kw["beta_bounds"][0], None)] + [(None, None)] * 4,
-                     options=dict(xatol=1e-8, fatol=1e-12, maxiter=4000))
+        r = optimize(C, ds, P, xb, n_starts=1, fit_r=fit_r)
         return r.fun, r.x
 
     print(f"{'channel':28s} {'1-F':>9s} {'added':>9s}")
@@ -1048,5 +1013,112 @@ def error_budget(C, ds, P_full, beta_min=1.0, global_each=False, **best_kw):
         print(f"{name:28s} {f:9.4f} {f - (1 - Fb):+9.4f}")
     f, x = opt(P_full)
     print(f"{'ALL channels':28s} {f:9.4f} {f - (1 - Fb):+9.4f}")
-    print("optimum (beta, r_out, dc, om_p, phi) =", np.round(x, 4))
+    print("optimum (alpha, r_out, dc, om_p, phi) =", np.round(x, 4))
     return 1 - f, x
+
+
+# --------------------------------------------------------------------------
+# self test
+# --------------------------------------------------------------------------
+def _F_original(p, C, ds, kappa=21.6, gamma=0.123, eta=0.64, beta=1.5):
+    """Your original function, kept verbatim for regression testing."""
+    def coherent_overlap(a, b):
+        return np.exp(-0.5 * (np.abs(a) ** 2 + np.abs(b) ** 2) + np.conj(a) * b)
+
+    def cat_overlap(a, b, th):
+        norm = 2 * (1 + np.exp(-2 * np.abs(b) ** 2) * np.cos(th))
+        return (coherent_overlap(a, b) + np.exp(-1j * th) * coherent_overlap(a, -b)) / np.sqrt(norm)
+
+    def amps(g, om_p, dc, om_a):
+        Z = kappa / 2 - 1j * dc + g ** 2 / (gamma / 2 - 1j * (om_p - om_a))
+        r = 1 - eta * kappa / Z
+        t = -kappa * np.sqrt(eta * (1 - eta)) / Z
+        G = -1j * g * np.sqrt(gamma * kappa * eta) / ((gamma / 2 - 1j * (om_p - om_a)) * Z)
+        return r, np.array([t, G])
+
+    alpha, dc, om_p, phi = p
+    g = np.sqrt(C * kappa * gamma / 4)
+    ru, eu = amps(g, om_p, dc, ds)
+    rd, ed = amps(g, om_p, dc, 0)
+    b = beta * np.exp(1j * phi)
+    D = np.exp(-0.5 * alpha ** 2 * np.sum(abs(eu - ed) ** 2))
+    diag, X = 0, 0
+    for m, th in [(1, 0), (-1, np.pi)]:
+        u, d = cat_overlap(ru * alpha, b, th), cat_overlap(rd * alpha, b, th)
+        diag += abs(u) ** 2 + abs(d) ** 2
+        X += m * D * u * np.conj(d)
+    return 1 - (diag + 2 * abs(X)) / 4
+
+
+def self_test(nmax=50):
+    from scipy.linalg import expm
+    rng = np.random.default_rng(1)
+    # 1) coherent input, all new channels off -> identical to the original model
+    err = 0.0
+    for _ in range(20):
+        al, dc, om_p, phi = rng.normal(0, 1, 4) * [1, 5, 5, 1] + [2, 0, 0, 0]
+        C, ds = 20 + 150 * rng.random(), 5 * rng.random()
+        err = max(err, abs(_F_original([al, dc, om_p, phi], C, ds)
+                           - infidelity([al, 0.0, dc, om_p, phi], C, ds, SiVParams(beta=1.5))))
+    print(f"[test] max |F_original - F_new| (coherent input, no extra channels): {err:.1e}")
+    # 2) photon-number conservation of the input-output relations incl. dephasing
+    r, t, Gr, Gd = branch_amplitudes(SiVParams(gamma_d=0.3), 5.0, 1.3, 0.7, np.linspace(-3, 3, 13))
+    print(f"[test] max ||r|^2+|t|^2+|G|^2+|G_d|^2 - 1| : "
+          f"{np.max(abs(abs(r)**2 + abs(t)**2 + abs(Gr)**2 + abs(Gd)**2 - 1)):.1e}")
+    # 3) squeezed input built from the coherent-state superposition vs expm
+    Nb = 3 * nmax
+    a = np.diag(np.sqrt(np.arange(1, Nb)), 1)
+    ket0 = np.eye(Nb)[0]
+    D_ = lambda b: expm(b * a.T - np.conj(b) * a)
+    S_ = lambda r: expm(r / 2 * (a @ a - a.T @ a.T))
+    err = 0.0
+    for al, r in ((1.7, 0.5), (2.2, -0.6)):
+        exact = (D_(al) @ S_(r) @ ket0)[:nmax + 1]
+        err = max(err, 1 - abs(np.vdot(exact, input_state(al, r, nmax, 60))))
+    print(f"[test] input state D(alpha)S(r)|0> from coherent superposition: 1-overlap = {err:.1e}")
+    # 4) exact (Gaussian-integral) fidelity vs explicit Fock-space density
+    #    matrices, everything on, squeezed input and squeezed target
+    for r_in in (0.0, 0.4):
+        P = SiVParams(beta=1.5, r_in=r_in, gamma_d=0.03, sigma_sd=0.1, sigma_sd_diff=0.03,
+                      b_flip=0.01, p_dark=0.02, eta_out=0.9, xi=0.95, r_bg=0.3, eps_init=0.01,
+                      rot_err1=0.02, rot_err2=-0.02, t_over_T2=0.1, eps_ro_up=0.01,
+                      eps_ro_down=0.02, n_quad=6, n_tau=4)
+        p, C, ds = [2.7, 0.2, 19.4, 4.6, -1.6], 105, 2.0
+        F_fock = 0.0
+        for m, th in TARGETS:
+            T = D_(P.beta) @ S_(p[1]) @ ket0 + np.exp(-1j * th) * D_(-P.beta) @ S_(p[1]) @ ket0
+            T = (T / np.linalg.norm(T))[:nmax + 1]
+            rho, pm = heralded_state(p, C, ds, P, m, nmax, n_gh=60)
+            F_fock += pm * np.vdot(T, rho @ T).real
+        print(f"[test] r_in={r_in}: analytic F = {fidelity(p, C, ds, P):.10f},  "
+              f"Fock-space F = {F_fock:.10f}")
+    # 5) ideal fidelity: analytic coherent-input formula
+    eta, C, b = 0.9, 50.0, 1.5
+    ru, rd = 1 - 2 * eta / (1 + C), 1 - 2 * eta
+    F_id, a_id, _ = ideal_fidelity(eta, C, b, 0.0, fit_r=False)
+    print(f"[test] ideal F (eta={eta}, C={C}, beta={b}) = {F_id:.6f}, alpha = {a_id:.4f} "
+          f"(branch half-separation alpha (r_u - r_d)/2 = {a_id * (ru - rd) / 2:.4f})")
+
+
+if __name__ == "__main__":
+    self_test()
+
+    C, ds = 105, 2.0                     # cooperativity, spin-dependent optical splitting
+
+    # Illustrative placeholder values - replace with your measured numbers.
+    P = SiVParams(
+        kappa=21.6, gamma=0.123, eta=0.64, beta=1.5, r_in=0.0,
+        gamma_d=0.02, dephasing_whichpath="incoherent",
+        sigma_sd=0.05, sigma_sd_diff=0.01,
+        b_flip=2e-3, p_dark=0.01,
+        eta_out=0.90, xi=0.97, r_bg=0.0,
+        eps_init=0.01, rot_err1=0.01, rot_err2=0.01,
+        t_over_T2=0.05, T2_exponent=2.0,
+        eps_ro_up=0.01, eps_ro_down=0.01,
+    )
+    F_id, a_id, r_id = ideal_fidelity(P.eta, C, P.beta, P.r_in)
+    print(f"ideal fidelity (resonant, g_down = 0): F = {F_id:.4f} at alpha = {a_id:.3f}, r_out = {r_id:.3f}")
+    print("\nError budget (each channel alone, re-optimised):")
+    F, x = error_budget(C, ds, P)
+    F, info = fidelity(x, C, ds, P, return_details=True)
+    print(f"optimal readout phase chi = {info['chi']:.3f} rad, mean |<E_d|E_u>| = {info['coherence_|O|']:.3f}")

@@ -1,45 +1,46 @@
 """
-Desktop GUI for the cat-state model, backed by the shared result store.
+Desktop GUI for cqed_cat.modelv2
 
-Run from the repository root:
+Layout: parameter panel on the left (native input fields), plot area on the
+right. Typing values, switching the herald outcome or resizing the window never
+recomputes anything. The model, the Wigner functions and the figure are only
+generated when you press
 
-    python -m cqed_cat.gui                    # uses results/results.csv
-    python -m cqed_cat.gui --store other.csv
+    Update     recompute figures and fidelities at the current operating point
+    Optimise   global search, best(): differential evolution over the two
+               detunings (as in IonQ's find_pi_point), then local polish
+    Refine     local Nelder-Mead refinement from the current point, then update
 
-Layout: parameter panel on the left, plot area on the right. Typing values,
-switching the herald outcome or resizing the window never recomputes anything.
-Work is only done when you press
+All three run in a background thread, so the window stays responsive; Optimise
+and Refine can be cancelled. The figure is rendered once into a bitmap and only
+rescaled when the window is resized. Both herald outcomes (even/odd) are
+computed at every update, so switching between them is instant.
 
-    Update     redraw figures and fidelities at the current operating point
-               (nothing is stored: the operating point is not an optimum)
-    Optimise   global search best(). If the store already holds an optimum for
-               these inputs it is loaded instead (tick "re-optimise" to search
-               again; the stored row is only replaced if F improves)
-    Refine     local Nelder-Mead refinement from the current point; the result
-               is stored if it beats the stored optimum
-
-Every optimisation result goes into the same ResultStore the notebook uses, so
-points optimised here show up in notebook sweeps and vice versa. The status
-line under the buttons says whether the current inputs are already stored.
-
-All work runs in a background thread; Optimise and Refine can be cancelled.
-Both herald outcomes are rendered at every update, so switching is instant.
-
-Requirements: numpy, scipy, matplotlib, pandas and one Qt binding
+Requirements: numpy, scipy, matplotlib and one Qt binding
 (pip install PySide6   or   pip install PyQt6 / PyQt5).
+
+The target cat size beta and the input squeezing r_in are inputs; the
+optimisers choose the input amplitude alpha, the target squeezing r_out (only
+for a squeezed input), the detunings and the target phase.
+
+Presets are read from siv_presets.json next to this file (created with the
+built-in presets if it is missing); edit it to add or change presets.
+
+Run from the repository root:  python -m cqed_cat.guiv2
 """
-import argparse
 import sys
+import os
+import json
 import threading
 import traceback
-
 import numpy as np
+from dataclasses import replace
+
+import matplotlib
 from matplotlib.backends.qt_compat import QtWidgets, QtCore, QtGui
 
-from .model import squeezing_dB, OptimisationCancelled
+from .model import (SiVParams, optimize, best, squeezing_dB, OptimisationCancelled)
 from .plots import compute_states, make_figure, figure_to_rgba
-from .store import DEFAULT_PATH, ResultStore, canonical, model_inputs
-from .sweep import compute_point, point_vector
 
 
 # --------------------------------------------------------------------------
@@ -57,6 +58,7 @@ AlignCenter = qenum(QtCore.Qt, "AlignmentFlag", "AlignCenter")
 KeepAspect = qenum(QtCore.Qt, "AspectRatioMode", "KeepAspectRatio")
 Smooth = qenum(QtCore.Qt, "TransformationMode", "SmoothTransformation")
 RGBA8888 = qenum(QtGui.QImage, "Format", "Format_RGBA8888")
+Expanding = qenum(QtWidgets.QSizePolicy, "Policy", "Expanding")
 Ignored = qenum(QtWidgets.QSizePolicy, "Policy", "Ignored")
 
 
@@ -78,7 +80,7 @@ GROUPS = [
         ("eta", "η = κ<sub>wg</sub>/κ", unit_open, "fraction of cavity decay into the waveguide"),
         ("ds", "Δ<sub>s</sub> (spin splitting)", anyval,
          "optical frequency difference of the spin-up and spin-down transitions"),
-        ("alpha", "input α", nonneg, "coherent amplitude of the input pulse (fixed)"),
+        ("beta", "target cat β", pos, "amplitude of the target cat (fixed); the input α is optimised"),
         ("r_in", "input squeezing r<sub>in</sub>", sqz,
          "input D(α)S(r)|0>; r > 0 squeezes the amplitude quadrature, r < 0 the phase "
          "quadrature; 8.69·r dB")]),
@@ -102,16 +104,111 @@ GROUPS = [
         ("t_over_T2", "t<sub>seq</sub>/T<sub>2</sub>", nonneg, "sequence duration over spin T2"),
         ("eps_ro", "readout error ε<sub>ro</sub>", unit, "spin readout misassignment probability")]),
 ]
-CHECKS = {k: c for _, fs in GROUPS for k, _, c, _ in fs}
-POINT = [("beta", "target β"), ("r_out", "target squeezing r<sub>out</sub>"),
+POINT = [("alpha", "input α"), ("r_out", "target squeezing r<sub>out</sub>"),
          ("dc", "Δ<sub>c</sub> (probe−cavity)"), ("om_p", "ω<sub>p</sub> (probe)"),
          ("phi", "target phase φ")]
 POINT_KEYS = [k for k, _ in POINT]
-DEFAULT_POINT = (1.3956, 0.0, 24.686, 3.3998, 0.7744)
 
 
 def _fmt(x):
     return f"{x:.6g}"
+
+
+# --------------------------------------------------------------------------
+# presets (all in an editable JSON file)
+# --------------------------------------------------------------------------
+PRESET_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "siv_presets.json")
+
+PRESET_README = [
+    "Presets for cqed_cat/guiv2.py. Edit freely; the GUI re-reads this file every time the preset list is opened.",
+    "Each preset has an optional 'description' (shown as tooltip) and either or both of:",
+    "  'device': {g, kappa_wg, kappa_sc, gamma, ds}  -> sets kappa = kappa_wg + kappa_sc, gamma, C = 4 g^2/(kappa gamma), eta = kappa_wg/kappa, ds",
+    "  'values': any GUI input field, applied after 'device'. Field keys: kappa, gamma, C, eta, ds, beta, r_in,",
+    "            gamma_d, sigma_sd, sigma_sd_diff, b_flip, p_dark, eta_out, xi, eps_init, rot_err, t_over_T2, eps_ro",
+    "Fields a preset does not mention keep their current value. All rates/frequencies in the same unit as kappa.",
+    "Keys starting with '_' are ignored. 'Save current...' in the GUI adds a preset with every field to this file."
+]
+
+DEFAULT_PRESETS = {
+    "GUI default": {
+        "description": "kappa = 21.6, gamma = 0.123, C = 105, eta = 0.99, ds = 2 (arbitrary units), "
+                       "beta = 1.5, no errors",
+        "values": dict(kappa=21.6, gamma=0.123, C=105.0, eta=0.99, ds=2.0, beta=1.5, r_in=0.0,
+                       gamma_d=0.0, sigma_sd=0.0, sigma_sd_diff=0.0, b_flip=0.0, p_dark=0.0,
+                       eta_out=1.0, xi=1.0, eps_init=0.0, rot_err=0.0, t_over_T2=0.0, eps_ro=0.0)},
+    "Knaut-like (IonQ)": {
+        "description": "IonQ notebook: g = 3.8, kappa_wg = 60, kappa_sc = 20, gamma = 0.10 GHz, "
+                       "ds = 1.05 GHz (matched); C = 7.22, eta = 0.75",
+        "device": dict(g=3.8, kappa_wg=60.0, kappa_sc=20.0, gamma=0.10, ds=1.05)},
+    "Stas 2026 L (IonQ)": {
+        "description": "IonQ notebook: g = 8.8, kappa_wg = 70, kappa_sc = 14, gamma = 0.107 GHz, "
+                       "ds = 0.62 GHz; C = 34.5, eta = 0.833",
+        "device": dict(g=8.8, kappa_wg=70.0, kappa_sc=14.0, gamma=0.107, ds=0.62)},
+}
+
+
+def device(g, kappa_wg, kappa_sc, gamma, ds):
+    """Cavity-QED fields from g, kappa_wg, kappa_sc, gamma, splitting (same units)."""
+    kappa = kappa_wg + kappa_sc
+    return dict(kappa=kappa, gamma=gamma, C=4 * g ** 2 / (kappa * gamma), eta=kappa_wg / kappa,
+                ds=ds)
+
+
+def preset_values(entry):
+    """Input-field values of one preset: 'device' first, then 'values' on top."""
+    vals = {}
+    if "device" in entry:
+        vals.update(device(**{k: float(v) for k, v in entry["device"].items()}))
+    vals.update({k: float(v) for k, v in entry.get("values", {}).items()})
+    return vals
+
+
+def load_presets(path=None):
+    """Presets from the JSON file; the file is created with the built-in presets
+    if it does not exist. Returns ({name: entry}, error message or '')."""
+    path = path or PRESET_FILE
+    if not os.path.exists(path):
+        try:
+            save_presets({"_readme": PRESET_README, **DEFAULT_PRESETS}, path)
+        except OSError as e:
+            return dict(DEFAULT_PRESETS), f"could not create {path}: {e}"
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as e:
+        return {}, f"could not read {path}: {e}"
+    out, bad = {}, []
+    for name, entry in raw.items():
+        if name.startswith("_"):
+            continue
+        try:
+            preset_values(entry)
+            out[name] = entry
+        except Exception:
+            bad.append(name)
+    return out, (f"ignored malformed presets: {', '.join(bad)}" if bad else "")
+
+
+def save_presets(presets, path=None):
+    path = path or PRESET_FILE
+    raw = {}
+    try:
+        with open(path) as f:
+            raw = json.load(f)
+    except (OSError, ValueError):
+        pass
+    keep = {k: v for k, v in raw.items() if k.startswith("_")}   # keep the readme
+    keep.setdefault("_readme", PRESET_README)
+    with open(path, "w") as f:
+        json.dump({**keep, **presets}, f, indent=1)
+
+
+def _defaults():
+    P = SiVParams(eta=0.99, beta=1.5, r_in=0.0)     # no SiV, photonic or spin errors
+    vals = {k: float(getattr(P, k)) for _, fs in GROUPS for k, *_ in fs
+            if k not in ("C", "ds", "rot_err", "eps_ro")}
+    vals.update(C=105.0, ds=2.0, rot_err=P.rot_err1, eps_ro=P.eps_ro_up)
+    return P, vals
 
 
 # --------------------------------------------------------------------------
@@ -155,18 +252,26 @@ class Bridge(QtCore.QObject):
     failed = QtCore.Signal(str)
 
 
-class MainWindow(QtWidgets.QMainWindow):
-    """params: overrides of store.DEFAULTS (any parameter, including ones without
-    an input field such as n_quad); point: initial (beta, r_out, dc, om_p, phi)."""
+class PresetCombo(QtWidgets.QComboBox):
+    """Combo box that re-reads the preset file every time it is opened."""
 
-    def __init__(self, store=None, params=None, point=DEFAULT_POINT):
+    def __init__(self, refill):
+        super().__init__()
+        self._refill = refill
+
+    def showPopup(self):
+        self._refill()
+        super().showPopup()
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(self, P=None, vals=None, p=(1.5192, 0.0, 24.7163, 3.3939, 0.7714)):
         super().__init__()
         self.setWindowTitle("SiV cavity QED: heralded cat states")
-        self.store = store if store is not None else ResultStore()
-        self.base = canonical(params or {})          # also holds the hidden parameters
-        self.vals = {k: self.base[k] for k in CHECKS if k in self.base}
-        self.vals.update(rot_err=self.base["rot_err1"], eps_ro=self.base["eps_ro_up"])
-        self.point = dict(zip(POINT_KEYS, point))
+        P0, v0 = _defaults()
+        self.P = replace(P or P0, r_bg=0.0)
+        self.vals = dict(v0, **(vals or {}))
+        self.point = dict(zip(POINT_KEYS, p))
         self.result = None           # last computed data
         self.figs = {}               # rendered RGBA bitmaps per herald outcome
         self._edit_gen = 0           # incremented on every edit
@@ -178,19 +283,30 @@ class MainWindow(QtWidgets.QMainWindow):
         self.bridge.finished.connect(self._on_finished)
         self.bridge.failed.connect(self._on_failed)
         self._build()
-        row = self.store.get(self._current_params())
-        if row is not None:
-            self.point = dict(zip(POINT_KEYS, point_vector(row)))
         self._show_point()
-        self._update_store_status()
-        self.status.showMessage(
-            ("Stored optimum loaded. " if row is not None else "")
-            + "Press Update to draw the current operating point, or Optimise.")
+        self.status.showMessage("Press Update (default operating point) or Optimise to "
+                                "generate the figure.")
 
     # ---------------------------------------------------------------- layout
     def _build(self):
         panel = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(panel)
+
+        box = QtWidgets.QGroupBox("Presets")
+        row = QtWidgets.QHBoxLayout(box)
+        self.preset_combo = PresetCombo(self._fill_presets)
+        self.preset_combo.setToolTip(f"Presets from {PRESET_FILE} (re-read whenever this list "
+                                     "is opened). Fields a preset does not mention are kept.")
+        self._fill_presets()
+        self.preset_combo.activated.connect(lambda i: self._apply_preset(
+            self.preset_combo.itemData(i)))
+        b_save = QtWidgets.QPushButton("Save current…")
+        b_save.setToolTip(f"save all current input values as a preset in {PRESET_FILE}")
+        b_save.clicked.connect(self._save_preset)
+        row.addWidget(self.preset_combo, 1)
+        row.addWidget(b_save)
+        lay.addWidget(box)
+
         self.edits = {}
         for title, fields in GROUPS:
             box = QtWidgets.QGroupBox(title)
@@ -209,38 +325,26 @@ class MainWindow(QtWidgets.QMainWindow):
 
         box = QtWidgets.QGroupBox("Optimiser settings")
         form = QtWidgets.QFormLayout(box)
-        self.window_combo = QtWidgets.QComboBox()
-        self.window_combo.addItems(["both", "physics", "full"])
-        self.window_combo.setToolTip("Δc window for the 'grid' start points: physics window, "
-                                     "dc_min = 0, or both")
-        self.strategy_combo = QtWidgets.QComboBox()
-        self.strategy_combo.addItems(["screen", "grid", "both"])
-        self.strategy_combo.setToolTip(
-            "screen: evaluate F on a 61×81 (Δc, ω_p) grid with β and φ taken from the nominal "
-            "reflection coefficients, then start L-BFGS-B from the 24 best separated points.\n"
-            "grid: the original start grid (Δc window × ω_p starts × φ starts).\nboth: both.")
-        self.ndc_spin = QtWidgets.QSpinBox()
-        self.ndc_spin.setRange(2, 50)
-        self.ndc_spin.setValue(8)
-        self.jobs_spin = QtWidgets.QSpinBox()
-        self.jobs_spin.setRange(1, 64)
-        self.jobs_spin.setValue(1)
-        self.jobs_spin.setToolTip("parallel processes for best()")
-        self.beta_min = QtWidgets.QLineEdit(_fmt(self.base["beta_min"]))
-        self.beta_min.setToolTip("lower bound on the target β. With α fixed the optimiser may "
-                                 "prefer small cats, which are easier to make; raise this to "
-                                 "force a minimum cat size. Part of the store key.")
-        self.beta_min.textEdited.connect(lambda text: self._on_edit(None))
-        self.force_cb = QtWidgets.QCheckBox("re-optimise even if stored")
-        self.force_cb.setToolTip("Optimise normally loads a stored optimum for these inputs. "
-                                 "Tick to search again (e.g. with other start points); the "
-                                 "stored row is only replaced if F improves.")
-        form.addRow("start points", self.strategy_combo)
-        form.addRow("Δc window (grid)", self.window_combo)
-        form.addRow("Δc starts per sign (grid)", self.ndc_spin)
-        form.addRow("processes", self.jobs_spin)
-        form.addRow("min target β", self.beta_min)
-        form.addRow(self.force_cb)
+        form.setLabelAlignment(AlignRight)
+
+        def spin(lo, hi, val, tip):
+            w = QtWidgets.QSpinBox()
+            w.setRange(lo, hi)
+            w.setValue(val)
+            w.setToolTip(tip)
+            return w
+        self.pop_spin = spin(4, 100, 15, "differential evolution population per parameter "
+                                         "(2 × this many members; IonQ used 30)")
+        self.gen_spin = spin(5, 2000, 150, "maximum number of generations (stops earlier when "
+                                           "the population has converged)")
+        self.nloc_spin = spin(1, 20, 3, "local polishes (all five parameters) from the best "
+                                        "distinct members of the final population")
+        self.alpha_max = QtWidgets.QLineEdit("10")
+        self.alpha_max.setToolTip("upper bound on the input amplitude α")
+        form.addRow("population / parameter", self.pop_spin)
+        form.addRow("max generations", self.gen_spin)
+        form.addRow("local polishes", self.nloc_spin)
+        form.addRow("max input α", self.alpha_max)
         lay.addWidget(box)
         lay.addStretch(1)
 
@@ -270,17 +374,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.res = {}
         tips = {"F_ideal": "Light either sees the atom or not: resonant probe and cavity, "
                            "spin-down transition uncoupled (g = 0), no SiV decoherence, no photonic "
-                           "or spin errors. Only η and C (and the input α, r_in) enter: outputs "
-                           "|r↑α⟩, |r↓α⟩ with r↑ = 1 − 2η/(1+C), r↓ = 1 − 2η, target cat centred "
-                           "at the origin (no displacement). β ≥ min target β and r_out are "
-                           "optimised.",
+                           "or spin errors. Only η and C (and β, r_in) enter: outputs "
+                           "|r↑α⟩, |r↓α⟩ with r↑ = 1 − 2η/(1+C), r↓ = 1 − 2η, target cat of size β "
+                           "centred at the origin (no displacement). α and r_out are optimised.",
                 "F_base": "Best fidelity of a coherent state with the even target cat (no "
                           "spin-light entanglement needed). F at or below this value does not "
-                          "demonstrate a cat; small β targets make it large.",
+                          "demonstrate a cat; it depends only on β (and r_out).",
+                "neg": "Most negative value of the Wigner function of the shown outcome, in the "
+                       "convention where the vacuum peak is 1 (πW(x, p); an ideal odd cat has −1). "
+                       "In brackets: the same for the target cat. 0 means no negativity.",
                 "coh": "which-path coherence |⟨E_d|E_u⟩| of all loss modes at the mean input amplitude"}
         for key, label in [("F_avg", "average F"), ("F_m", "F (shown outcome)"),
                            ("F_base", "coherent-state baseline"),
-                           ("F_ideal", "ideal F (η, C only)"), ("ideal_pt", "ideal β, r_out"),
+                           ("F_ideal", "ideal F (η, C only)"), ("ideal_pt", "ideal α, r_out"),
+                           ("neg", "largest negativity πW_min"),
                            ("pm", "P(m)"), ("coh", "|⟨E_d|E_u⟩|"), ("nbar", "n̄ output")]:
             l = QtWidgets.QLabel("–")
             lab = QtWidgets.QLabel(label)
@@ -300,10 +407,10 @@ class MainWindow(QtWidgets.QMainWindow):
         bottom.addWidget(box)
 
         box = QtWidgets.QGroupBox("Actions")
-        btns = QtWidgets.QGridLayout(box)
+        btns = QtWidgets.QVBoxLayout(box)
         self.b_update = QtWidgets.QPushButton("Update")
-        self.b_opt = QtWidgets.QPushButton("Optimise (global)")
         self.b_ref = QtWidgets.QPushButton("Refine (local)")
+        self.b_opt = QtWidgets.QPushButton("Optimise (global)")
         self.b_cancel = QtWidgets.QPushButton("Cancel")
         self.b_save = QtWidgets.QPushButton("Save figure…")
         self.b_update.clicked.connect(lambda: self.run("update"))
@@ -312,19 +419,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.b_cancel.clicked.connect(self._stop.set)
         self.b_save.clicked.connect(self._save)
         self.b_cancel.setEnabled(False)
-        btns.addWidget(self.b_update, 0, 0)
-        btns.addWidget(self.b_ref, 0, 1)
-        btns.addWidget(self.b_opt, 1, 0)
-        btns.addWidget(self.b_cancel, 1, 1)
-        btns.addWidget(self.b_save, 2, 0, 1, 2)
+        for b in (self.b_update, self.b_ref, self.b_opt, self.b_cancel, self.b_save):
+            b.setSizePolicy(Expanding, qenum(QtWidgets.QSizePolicy, "Policy", "Fixed"))
+            btns.addWidget(b)
         self.dirty = QtWidgets.QLabel("")
         self.dirty.setStyleSheet("color: #c05000;")
         self.dirty.setWordWrap(True)
-        btns.addWidget(self.dirty, 3, 0, 1, 2)
-        self.store_status = QtWidgets.QLabel("")
-        self.store_status.setWordWrap(True)
-        self.store_status.setToolTip(str(self.store.path))
-        btns.addWidget(self.store_status, 4, 0, 1, 2)
+        btns.addWidget(self.dirty)
+        btns.addStretch(1)
+        box.setMinimumWidth(200)
         bottom.addWidget(box)
 
         self.view = PlotView()
@@ -346,20 +449,65 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status.addPermanentWidget(self.progress)
         self.resize(1500, 820)
 
+    # ---------------------------------------------------------------- presets
+    def _fill_presets(self):
+        self.presets, err = load_presets()
+        self.preset_combo.clear()
+        self.preset_combo.addItem("choose a preset…", None)
+        tip_role = qenum(QtCore.Qt, "ItemDataRole", "ToolTipRole")
+        for name, entry in self.presets.items():
+            self.preset_combo.addItem(name, name)
+            self.preset_combo.setItemData(self.preset_combo.count() - 1,
+                                          entry.get("description", ""), tip_role)
+        if err and hasattr(self, "status"):
+            self.status.showMessage(err)
+
+    def _apply_preset(self, name):
+        if not name:
+            return
+        vals = preset_values(self.presets[name])
+        unknown = [k for k in vals if k not in self.edits]
+        for k, v in vals.items():
+            if k in self.edits:
+                self.edits[k].setText(_fmt(v))
+                self._validate(k)
+        self._edit_gen += 1
+        self._set_dirty(True)
+        self._show_point()
+        msg = f"preset '{name}' applied"
+        if unknown:
+            msg += f"   (unknown fields ignored: {', '.join(unknown)})"
+        self.status.showMessage(msg)
+        self.preset_combo.setCurrentIndex(0)
+
+    def _save_preset(self):
+        try:
+            vals = self._read_inputs()
+        except ValueError as e:
+            self.status.showMessage(str(e))
+            return
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save preset", "Preset name:")
+        name = name.strip()
+        if not ok or not name or name.startswith("_"):
+            return
+        presets, _ = load_presets()
+        presets[name] = {"description": "saved from the GUI", "values": vals}
+        try:
+            save_presets(presets)
+        except OSError as e:
+            self.status.showMessage(f"could not save presets: {e}")
+            return
+        self._fill_presets()
+        self.status.showMessage(f"preset '{name}' saved to {PRESET_FILE}")
+
     # ---------------------------------------------------------------- inputs
     def _parse(self, key):
+        check = next(c for _, fs in GROUPS for k, _, c, _ in fs if k == key)
         try:
             x = float(self.edits[key].text().strip().replace(",", "."))
         except ValueError:
             return None
-        return x if np.isfinite(x) and CHECKS[key][0](x) else None
-
-    def _parse_beta_min(self):
-        try:
-            b = float(self.beta_min.text().strip().replace(",", "."))
-        except ValueError:
-            return None
-        return b if 0 < b < 20 else None
+        return x if np.isfinite(x) and check[0](x) else None
 
     def _validate(self, key):
         ok = self._parse(key) is not None
@@ -370,43 +518,28 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_edit(self, key):
         self._edit_gen += 1
-        if key is not None:
-            self._validate(key)
+        self._validate(key)
         self._set_dirty(True)
-        self._update_store_status()
 
     def _set_dirty(self, dirty):
         self.dirty.setText("Inputs changed since the figure was generated: "
                            "press Update, Refine or Optimise." if dirty else "")
 
-    def _current_params(self, strict=False):
-        """Full parameter dict (store format) from the input fields, or None if
-        a field is invalid (strict=True raises ValueError instead)."""
+    def _read_inputs(self):
         bad = [k for k in self.edits if not self._validate(k)]
-        bmin = self._parse_beta_min()
-        if bmin is None:
-            bad.append("min target β")
         if bad:
-            if strict:
-                raise ValueError("invalid value for: " + ", ".join(bad))
-            return None
-        params = dict(self.base)
-        params.update({k: self._parse(k) for k in self.edits}, beta_min=bmin, fit_r="auto")
-        return canonical(params)
+            raise ValueError("invalid value for: " + ", ".join(bad))
+        return {k: self._parse(k) for k in self.edits}
 
-    def _update_store_status(self):
-        params = self._current_params()
-        n = len(self.store.current)
-        if params is None:
-            txt = f"Result store: {n} points."
-        else:
-            row = self.store.get(params)
-            if row is None:
-                txt = f"Result store: {n} points; these inputs are not stored yet."
-            else:
-                txt = (f"Result store: {n} points; stored optimum for these inputs: "
-                       f"F = {row['F']:.5f} ({row['method']}, {row['timestamp']}).")
-        self.store_status.setText(txt)
+    def _params(self, v):
+        P = replace(self.P, kappa=v["kappa"], gamma=v["gamma"], eta=v["eta"],
+                    beta=v["beta"], r_in=v["r_in"],
+                    gamma_d=v["gamma_d"], sigma_sd=v["sigma_sd"],
+                    sigma_sd_diff=v["sigma_sd_diff"], b_flip=v["b_flip"], p_dark=v["p_dark"],
+                    eta_out=v["eta_out"], xi=v["xi"], eps_init=v["eps_init"],
+                    rot_err1=v["rot_err"], rot_err2=v["rot_err"], t_over_T2=v["t_over_T2"],
+                    eps_ro_up=v["eps_ro"], eps_ro_down=v["eps_ro"])
+        return P, v["C"], v["ds"]
 
     def _show_point(self):
         for k in POINT_KEYS:
@@ -421,57 +554,50 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._busy:
             return
         try:
-            params = self._current_params(strict=True)
+            v = self._read_inputs()
         except ValueError as e:
             self.status.showMessage(str(e))
             return
+        P, C, ds = self._params(v)
         p = np.array([self.point[k] for k in POINT_KEYS])
-        if not params["fit_r"]:          # target squeezing is fitted only for a squeezed input
+        try:
+            amax = float(self.alpha_max.text().replace(",", "."))
+            assert 0 < amax < 1e3
+        except (ValueError, AssertionError):
+            self.status.showMessage("invalid max input α")
+            return
+        fit_r = P.r_in != 0           # target squeezing is fitted only for a squeezed input
+        if not fit_r:
             p[1] = 0.0
-        p[0] = max(p[0], params["beta_min"])
-        best_kw = dict(strategy=self.strategy_combo.currentText(),
-                       window=self.window_combo.currentText(), n_dc=self.ndc_spin.value(),
-                       n_jobs=self.jobs_spin.value())
+        p[0] = min(max(p[0], 0.0), amax)
+        best_kw = dict(fit_r=fit_r, alpha_max=amax, popsize=self.pop_spin.value(),
+                       maxiter=self.gen_spin.value(), n_local=self.nloc_spin.value())
         self._run_gen = self._edit_gen
         self._stop.clear()
         self._set_busy(True, kind)
-        args = (kind, params, p, best_kw, self.force_cb.isChecked())
-        threading.Thread(target=self._work, args=args, daemon=True).start()
+        threading.Thread(target=self._work, args=(kind, P, p, C, ds, best_kw), daemon=True).start()
 
-    def _work(self, kind, params, p, best_kw, force):
+    def _work(self, kind, P, p, C, ds, best_kw):
         """Runs in the worker thread: never touch widgets here, only emit signals."""
         try:
             msg = ""
             prog = lambda i, n: self.bridge.progress.emit(i, n, kind)
-            stored = self.store.get(params)
-            if kind == "optimise" and stored is not None and not force:
-                p = point_vector(stored)
-                msg = (f"loaded stored optimum: F = {stored['F']:.5f} "
-                       f"({stored['method']}, {stored['timestamp']})")
-            elif kind in ("optimise", "refine"):
-                method = "global" if kind == "optimise" else "local"
-                r = compute_point(params, method, x0=p, best_kw=best_kw,
-                                  progress=prog, stop=self._stop.is_set)
-                kept = self.store.put(params, r)
-                p = np.array([r[k] for k in POINT_KEYS])
-                msg = f"{'best()' if method == 'global' else 'local refine'}: F = {r['F']:.5f}"
-                if method == "global":
-                    msg += f", {r['nfev']} evaluations"
-                    bounds = [b for b in r["on_bound"].split(";") if b]
-                    if "beta" in bounds:
-                        bounds.remove("beta")
-                        msg += "   (β at the min target β)"
-                    if bounds:
-                        msg += f"   WARNING: optimum on bound {bounds}"
-                if kept:
-                    msg += "   [stored]"
-                else:
-                    msg += f"   [store keeps its better F = {self.store.get(params)['F']:.5f}]"
+            if kind == "optimise":
+                F, p, info = best(C, ds, P, progress=prog, stop=self._stop.is_set, **best_kw)
+                msg = (f"best(): F = {F:.5f}, {info['nit']} generations, "
+                       f"{info['nfev']} evaluations")
+                if info["on_bound"]:
+                    msg += f"   WARNING: optimum on search bound {info['on_bound']}"
+            elif kind == "refine":
+                r = optimize(C, ds, P, p, n_starts=3, fit_r=best_kw["fit_r"],
+                             alpha_max=best_kw["alpha_max"],
+                             progress=prog, stop=self._stop.is_set)
+                p, msg = r.x, f"local refine: F = {1 - r.fun:.5f}"
             p = np.array(p, float)
             p[4] %= 2 * np.pi
             self.bridge.progress.emit(0, 0, "computing states and Wigner functions")
-            P, C, ds = model_inputs(params)
-            d = compute_states(P, p, C, ds, fit_r=params["fit_r"], beta_min=params["beta_min"])
+            d = compute_states(P, p, C, ds, fit_r=best_kw["fit_r"],
+                               alpha_max=best_kw["alpha_max"])
             self.bridge.progress.emit(0, 0, "rendering figure")
             figs = {m: figure_to_rgba(make_figure(d, m)) for m in (+1, -1)}
             self.bridge.finished.emit(dict(kind=kind, p=p, data=d, figs=figs, msg=msg))
@@ -488,14 +614,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.progress.setVisible(busy)
         if busy:
             self.progress.setRange(0, 0)
-            self.status.showMessage({"update": "updating …", "optimise": "optimising …",
+            self.status.showMessage({"update": "updating …", "optimise": "running best() …",
                                      "refine": "refining …"}[kind])
 
     def _on_progress(self, i, n, what):
         if n > 0:
             self.progress.setRange(0, n)
             self.progress.setValue(i)
-            self.status.showMessage(f"{what}: step {i}/{n}")
+            self.status.showMessage(f"{what}: step {i} of at most {n}")
         else:
             self.progress.setRange(0, 0)
             self.status.showMessage(what + " …")
@@ -507,7 +633,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.result, self.figs = res["data"], res["figs"]
         self._show_result()
         self._set_dirty(self._edit_gen != self._run_gen)
-        self._update_store_status()
         self.status.showMessage(res["msg"] or "updated")
 
     def _on_failed(self, msg):
@@ -527,7 +652,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.res["F_m"].setText(f"{h['F_m']:.5f}")
         self.res["F_base"].setText(f"{d['F_base']:.5f}")
         self.res["F_ideal"].setText(f"{d['F_ideal']:.5f}")
-        self.res["ideal_pt"].setText(f"{d['beta_ideal']:.3f}, {d['r_ideal']:.3f}")
+        self.res["ideal_pt"].setText(f"{d['alpha_ideal']:.3f}, {d['r_ideal']:.3f}")
+        self.res["neg"].setText(f"{h['Wmin']:+.4f}   (target {h['Wmin_T']:+.3f})")
         self.res["pm"].setText(f"{h['pm']:.4f}")
         self.res["coh"].setText(f"{d['coherence']:.4f}")
         self.res["nbar"].setText(f"{h['nbar']:.3f}")
@@ -544,13 +670,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.status.showMessage(f"saved {path}")
 
 
-def main(argv=None):
-    ap = argparse.ArgumentParser(description="Heralded cat-state GUI")
-    ap.add_argument("--store", default=str(DEFAULT_PATH),
-                    help="result CSV shared with the notebook (default: %(default)s)")
-    args = ap.parse_args(argv)
-    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv[:1])
-    win = MainWindow(store=ResultStore(args.store))
+def main():
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
+    win = MainWindow()
     win.show()
     run = getattr(app, "exec", None) or app.exec_
     return run()

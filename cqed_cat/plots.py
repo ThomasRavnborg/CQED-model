@@ -27,7 +27,7 @@ from matplotlib.backends.backend_agg import FigureCanvasAgg
 from scipy.linalg import expm
 
 from .model import (fidelity, wigner_heralded, wigner_squeezed_cat, _propagate,
-                   ideal_fidelity, coherent_baseline, branch_amplitudes)
+                     ideal_fidelity, coherent_baseline, branch_amplitudes)
 from .store import PARAM_COLS, POINT_COLS, canonical, model_inputs
 
 
@@ -89,16 +89,19 @@ U_SCALE = np.sqrt(2 / np.pi)
 W_SCALE = np.pi / 2
 
 
-def compute_states(P, p, C, ds, fit_r=True, beta_min=0.05, npts=None, max_work=6e7):
+def compute_states(P, p, C, ds, fit_r=True, alpha_max=10.0, npts=None, max_work=6e7):
     """Fidelities and exact Wigner functions for both herald outcomes, plus the
-    ideal reference fidelity. The input is shown as sent (along x); output and
+    ideal reference fidelity. p = (alpha, r_out, dc, om_p, phi); the target cat
+    amplitude is P.beta. The input is shown as sent (along x); output and
     target are shown in the target frame (cat along x), i.e. without the
     optimised rotation phi, so the input squeezing direction is kept.
+    Wmin / Wmin_T: most negative value of the output / target Wigner function,
+    with the vacuum peak scaled to 1 (an ideal odd cat has -1).
     All three Wigner functions are evaluated analytically (no Fock truncation).
     The grid is chosen fine enough to resolve the narrowest squeezed width and
     the interference fringes; max_work caps grid points x noise-grid size."""
-    beta, r_out = p[0], p[1]
-    alpha, r_in = P.alpha, P.r_in
+    alpha, r_out = p[0], p[1]
+    beta, r_in = P.beta, P.r_in
     rmax = max(abs(r_in), abs(r_out))
     L = max(max(abs(alpha), beta) + 2.0,  # cats / coherent states
             1.25 * np.exp(rmax) + 0.5,        # ~2.5 sigma of the anti-squeezed quadrature
@@ -111,16 +114,18 @@ def compute_states(P, p, C, ds, fit_r=True, beta_min=0.05, npts=None, max_work=6
         npts = int(min(npts, max(161, np.sqrt(max_work / work))))
     x = np.linspace(-L, L, npts)
     F_avg, info = fidelity(p, C, ds, P, return_details=True)
-    F_id, b_id, r_id = ideal_fidelity(P.eta, C, alpha, r_in, fit_r=fit_r, beta_min=beta_min)
+    F_id, a_id, r_id = ideal_fidelity(P.eta, C, beta, r_in, fit_r=fit_r, alpha_max=alpha_max)
     out = dict(L=L, alpha=alpha, r_in=r_in, beta=beta, r_out=r_out, F_avg=F_avg,
                F_base=coherent_baseline(beta, r_out), npts=npts,
-               coherence=info["coherence_|O|"], F_ideal=F_id, beta_ideal=b_id, r_ideal=r_id,
+               coherence=info["coherence_|O|"], F_ideal=F_id, alpha_ideal=a_id, r_ideal=r_id,
                W_in=wigner_squeezed_coherent(alpha, r_in, x, x), herald={})
     Wh = wigner_heralded(p, C, ds, P, x)
     for m, theta in ((+1, 0.0), (-1, np.pi)):
         W, pm, Fm, nb = Wh[m]
-        out["herald"][m] = dict(pm=pm, F_m=Fm, nbar=nb,
-                                W_out=W, W_T=wigner_squeezed_cat(beta, theta, r_out, x))
+        W_T = wigner_squeezed_cat(beta, theta, r_out, x)
+        out["herald"][m] = dict(pm=pm, F_m=Fm, nbar=nb, W_out=W, W_T=W_T,
+                                Wmin=min(float(W.min()) * W_SCALE, 0.0),
+                                Wmin_T=min(float(W_T.min()) * W_SCALE, 0.0))
     return out
 
 
@@ -219,7 +224,7 @@ def show_point(row, m=+1):
     p = canonical({k: row[k] for k in PARAM_COLS})
     P, C, ds = model_inputs(p)
     x = row[POINT_COLS].to_numpy(float)
-    d = compute_states(P, x, C, ds, fit_r=p["fit_r"], beta_min=p["beta_min"])
+    d = compute_states(P, x, C, ds, fit_r=p["fit_r"], alpha_max=p["alpha_max"])
     return make_figure(d, m)
 
 
@@ -228,7 +233,8 @@ def show_point(row, m=+1):
 # --------------------------------------------------------------------------
 LABELS = {"F": r"$F$", "F_ideal": r"$F_{\rm ideal}$", "F_base": r"$F_{\rm coh}$",
           "F_plus": r"$F_{+}$", "F_minus": r"$F_{-}$", "P_plus": r"$P(+)$",
-          "beta": r"$\beta$", "r_out": r"$r_{\rm out}$", "dc": r"$\Delta_c$",
+          "beta": r"$\beta$", "alpha_ideal": r"$\alpha_{\rm ideal}$", "r_out": r"$r_{\rm out}$",
+          "dc": r"$\Delta_c$",
           "om_p": r"$\omega_p$", "phi": r"$\varphi$", "coherence": r"$|\langle E_d|E_u\rangle|$",
           "C": r"$C$", "ds": r"$\Delta_s$", "eta": r"$\eta$", "alpha": r"$\alpha$",
           "r_in": r"$r_{\rm in}$", "gamma_d": r"$\gamma_d$", "sigma_sd": r"$\sigma$",

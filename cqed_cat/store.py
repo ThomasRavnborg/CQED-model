@@ -1,7 +1,7 @@
 """
 Shared, persistent table of optimised operating points.
 
-    store = ResultStore()                 # results/results.csv in the repo root
+    store = ResultStore()                 # results/results_v2.csv in the repo root
     store.get(params)                     # stored row for these inputs, or None
     store.put(params, result)             # add a result (kept only if F improves)
     store.select(eta=0.99, ds=2)          # rows matching some parameter values
@@ -15,14 +15,14 @@ What identifies a point
 A point's key is a hash of every input that changes the optimum:
 
   * every SiVParams field, plus C and ds;
-  * the optimiser constraints beta_min and fit_r;
-  * MODEL_VERSION, a hash of cqed_cat/model.py.
+  * the optimiser constraints alpha_max and fit_r;
+  * MODEL_VERSION, a hash of cqed_cat/modelv2.py.
 
-Editing model.py therefore changes MODEL_VERSION. Old rows stay in the file but
+Editing modelv2.py therefore changes MODEL_VERSION. Old rows stay in the file but
 are no longer matched (see ResultStore.versions). Plotting, GUI and sweep code
 are not part of the hash, so editing them never invalidates results.
 
-The search settings of best() (strategy, n_screen, ...) are *not* part of the
+The search settings of best() (popsize, maxiter, n_local, ...) are *not* part of the
 key: a row is "the best optimum found so far for these inputs". A new result
 for an existing key replaces the stored one only if its fidelity is higher.
 
@@ -39,11 +39,15 @@ Parameter dicts
 ---------------
 Any SiVParams field can be given, plus
     C, ds        cooperativity and spin splitting (same units as kappa)
-    beta_min     smallest accepted target cat amplitude (default 1.0)
+    alpha_max    largest accepted input amplitude alpha (default 10.0)
     fit_r        optimise the target squeezing; "auto" (default) = r_in != 0
     rot_err      shorthand for rot_err1 = rot_err2
     eps_ro       shorthand for eps_ro_up = eps_ro_down
-Anything not given takes its value from DEFAULTS.
+Anything not given takes its value from DEFAULTS. The target cat amplitude
+beta is a SiVParams field (an input); the input amplitude alpha is optimised.
+
+The v2 schema (alpha optimised, beta fixed) differs from the v1 schema, so v2
+results live in their own file, results/results_v2.csv.
 """
 import hashlib
 import json
@@ -57,11 +61,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import model
+from . import modelv2 as model
 from .model import SiVParams
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_PATH = REPO_ROOT / "results" / "results.csv"
+DEFAULT_PATH = REPO_ROOT / "results" / "results_v2.csv"
 
 
 def _model_version():
@@ -73,15 +77,15 @@ def _model_version():
 MODEL_VERSION = _model_version()
 
 # Default inputs (shared by notebook, sweeps and GUI): no SiV, photonic or spin errors.
-DEFAULTS = dict(asdict(SiVParams(eta=0.99, alpha=1.5)), C=105.0, ds=2.0, beta_min=1.0,
+DEFAULTS = dict(asdict(SiVParams(eta=0.99, beta=1.5)), C=105.0, ds=2.0, alpha_max=10.0,
                 fit_r="auto")
 DEFAULTS["r_bg"] = 0.0
 ALIASES = {"rot_err": ("rot_err1", "rot_err2"), "eps_ro": ("eps_ro_up", "eps_ro_down")}
 
-POINT_COLS = ["beta", "r_out", "dc", "om_p", "phi"]          # the optimised vector p
-PARAM_COLS = [f.name for f in fields(SiVParams)] + ["C", "ds", "beta_min", "fit_r"]
+POINT_COLS = ["alpha", "r_out", "dc", "om_p", "phi"]         # the optimised vector p
+PARAM_COLS = [f.name for f in fields(SiVParams)] + ["C", "ds", "alpha_max", "fit_r"]
 RESULT_COLS = ["F", "F_plus", "F_minus", "P_plus", "P_minus", "nbar_plus", "nbar_minus",
-               *POINT_COLS, "chi", "coherence", "F_ideal", "beta_ideal", "r_ideal", "F_base",
+               *POINT_COLS, "chi", "coherence", "F_ideal", "alpha_ideal", "r_ideal", "F_base",
                "on_bound", "method", "nfev", "runtime_s", "timestamp", "model_version"]
 COLUMNS = PARAM_COLS + RESULT_COLS
 _STR_COLS = {"dephasing_whichpath", "on_bound", "method", "timestamp", "model_version"}
